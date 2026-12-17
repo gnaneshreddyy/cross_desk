@@ -1,0 +1,22 @@
+{
+  "name": "collab-editor-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "monaco-editor": "^0.57.0",
+    "socket.io-client": "^4.8.4",
+    "y-monaco": "^0.1.6",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
+  },
+  "devDependencies": {
+    "typescript": "~5.7.2",
+    "vite": "^8.3.5"
+  }
+}
