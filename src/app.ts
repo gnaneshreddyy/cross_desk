@@ -18,6 +18,16 @@ import { prisma } from "./shared/prisma.js";
 export function createApp() {
   const app = express();
 
+  // On Vercel the public route /api/(.*) reaches this service with the /api prefix
+  // still on the path. Strip it so the same routes answer at /auth and /api/auth.
+  app.use((req, _res, next) => {
+    if (req.url === "/api" || req.url.startsWith("/api/") || req.url.startsWith("/api?")) {
+      req.url = req.url.slice(4) || "/";
+      if (req.url.startsWith("?")) req.url = `/${req.url}`;
+    }
+    next();
+  });
+
   app.use(helmet());
   app.use(cors({ origin: corsOrigins, credentials: true }));
   app.use(compression());
