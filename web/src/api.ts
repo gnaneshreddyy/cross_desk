@@ -1,4 +1,5 @@
-// Thin REST client for the backend. Requests go through the Vite proxy at /api.
+// Thin REST client for the backend. Requests go to /api on the same origin: the Vite
+// proxy in dev, and the /api/(.*) rewrite to the "api" service on Vercel.
 
 export type User = { id: string; name: string; email: string };
 export type Role = "owner" | "editor" | "viewer";
