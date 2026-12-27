@@ -11,6 +11,7 @@ import { authRouter } from "./modules/auth/auth.routes.js";
 import { roomsRouter } from "./modules/rooms/rooms.routes.js";
 import { documentsRouter } from "./modules/documents/documents.routes.js";
 import { versionsRouter } from "./modules/versions/versions.routes.js";
+import { liveDocumentCount } from "./modules/collaboration/collaboration.service.js";
 import { errorHandler } from "./middleware/error-handler.js";
 import { mountSwagger } from "./swagger.js";
 import { prisma } from "./shared/prisma.js";
@@ -26,7 +27,7 @@ export function createApp() {
   app.use(rateLimit({ windowMs: 60_000, limit: 180 }));
 
   app.get("/health", (_req, res) => {
-    res.json({ status: "ok", service: "collaborative-code-editor-backend" });
+    res.json({ status: "ok", service: "collaborative-code-editor-backend", liveDocuments: liveDocumentCount() });
   });
 
   app.get("/health/ready", async (_req, res) => {

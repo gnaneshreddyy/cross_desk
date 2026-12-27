@@ -8,6 +8,7 @@ import { validate } from "../../shared/validate.js";
 import { HttpError } from "../../shared/http-error.js";
 import { requireRoomMember } from "../../shared/permissions.js";
 import { routeParam } from "../../shared/request.js";
+import { membershipChanged } from "../collaboration/access.js";
 import { writeAuditLog } from "../../shared/audit.js";
 
 const router = Router();
@@ -154,6 +155,8 @@ router.patch(
       data: { role: req.body.role }
     });
 
+    membershipChanged(userId, roomId);
+
     await writeAuditLog({
       actorId: currentUser.id,
       roomId,
@@ -185,6 +188,8 @@ router.delete(
     await prisma.roomMember.delete({
       where: { roomId_userId: { roomId, userId } }
     });
+
+    membershipChanged(userId, roomId);
 
     await writeAuditLog({ actorId: currentUser.id, roomId, action: "room.member_removed", metadata: { userId } });
 

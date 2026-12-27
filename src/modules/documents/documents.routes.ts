@@ -7,7 +7,7 @@ import { validate } from "../../shared/validate.js";
 import { requireDocumentMember, requireDocumentWriteAccess, requireRoomMember, requireRoomWriteAccess } from "../../shared/permissions.js";
 import { encodeStateFromContent } from "./document-state.js";
 import { routeParam } from "../../shared/request.js";
-import { replaceLiveDocumentState } from "../collaboration/collaboration.service.js";
+import { replaceDocumentContent } from "../collaboration/collaboration.service.js";
 import { writeAuditLog } from "../../shared/audit.js";
 
 const router = Router();
@@ -94,24 +94,14 @@ router.patch(
     const documentId = routeParam(req, "documentId");
     await requireDocumentWriteAccess(user.id, documentId);
 
-    const data: { title?: string; language?: string; content?: string; yjsState?: Buffer } = {
-      title: req.body.title,
-      language: req.body.language
-    };
-
     if (typeof req.body.content === "string") {
-      data.content = req.body.content;
-      data.yjsState = encodeStateFromContent(req.body.content);
+      await replaceDocumentContent(documentId, req.body.content, user.id);
     }
 
     const document = await prisma.document.update({
       where: { id: documentId },
-      data
+      data: { title: req.body.title, language: req.body.language }
     });
-
-    if (data.yjsState) {
-      await replaceLiveDocumentState(documentId, data.yjsState);
-    }
 
     await writeAuditLog({
       actorId: user.id,

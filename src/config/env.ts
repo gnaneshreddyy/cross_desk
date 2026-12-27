@@ -12,7 +12,8 @@ const envSchema = z.object({
   JWT_EXPIRES_IN: z.string().default("7d"),
   CORS_ORIGIN: z.string().default("*"),
   SNAPSHOT_INTERVAL_MS: z.coerce.number().int().positive().default(300000),
-  AUTOSAVE_DEBOUNCE_MS: z.coerce.number().int().positive().default(1500)
+  AUTOSAVE_DEBOUNCE_MS: z.coerce.number().int().positive().default(1500),
+  DOCUMENT_IDLE_MS: z.coerce.number().int().positive().default(30000)
 });
 
 export const env = envSchema.parse(process.env);

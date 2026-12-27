@@ -1,48 +1,55 @@
 import { prisma } from "../../shared/prisma.js";
-import { contentFromYjsState, encodeStateFromContent } from "../documents/document-state.js";
+import { contentFromYjsState } from "../documents/document-state.js";
 import { writeAuditLog } from "../../shared/audit.js";
 
-export async function createVersion(documentId: string, userId: string, yjsState?: Uint8Array | Buffer | null) {
-  const document = await prisma.document.findUniqueOrThrow({
-    where: { id: documentId },
-    include: { versions: { orderBy: { versionNumber: "desc" }, take: 1 } }
-  });
+export async function createVersion(
+  documentId: string,
+  userId: string,
+  yjsState: Uint8Array,
+  options: { skipIfUnchanged?: boolean } = {}
+) {
+  const content = contentFromYjsState(yjsState);
 
-  const versionNumber = (document.versions[0]?.versionNumber ?? 0) + 1;
-  const state = yjsState ? Buffer.from(yjsState) : document.yjsState;
-  const content = state ? contentFromYjsState(state) : document.content;
-
-  const version = await prisma.documentVersion.create({
-    data: {
-      documentId,
-      versionNumber,
-      content,
-      yjsState: state,
-      createdBy: userId
+  const created = await prisma.$transaction(async (tx) => {
+    // The lock makes numbering safe when two servers snapshot the same file at once.
+    await tx.$queryRaw`SELECT id FROM documents WHERE id = ${documentId} FOR UPDATE`;
+    const document = await tx.document.findUniqueOrThrow({
+      where: { id: documentId },
+      select: { roomId: true, versions: { orderBy: { versionNumber: "desc" }, take: 1 } }
+    });
+    const latest = document.versions[0];
+    if (options.skipIfUnchanged && latest?.content === content) {
+      return undefined;
     }
+
+    const version = await tx.documentVersion.create({
+      data: {
+        documentId,
+        versionNumber: (latest?.versionNumber ?? 0) + 1,
+        content,
+        yjsState: Buffer.from(yjsState),
+        createdBy: userId
+      }
+    });
+    return { version, roomId: document.roomId };
   });
+
+  if (!created) {
+    return undefined;
+  }
 
   await writeAuditLog({
     actorId: userId,
-    roomId: document.roomId,
+    roomId: created.roomId,
     documentId,
     action: "version.created",
-    metadata: { versionNumber }
+    metadata: { versionNumber: created.version.versionNumber }
   });
 
-  return version;
+  return created.version;
 }
 
-export async function restoreVersion(documentId: string, versionId: string) {
-  const version = await prisma.documentVersion.findFirstOrThrow({
-    where: { id: versionId, documentId }
-  });
-
-  const content = version.yjsState ? contentFromYjsState(version.yjsState) : version.content;
-  const yjsState = version.yjsState ?? encodeStateFromContent(content);
-
-  return prisma.document.update({
-    where: { id: documentId },
-    data: { content, yjsState }
-  });
+export async function getVersionContent(documentId: string, versionId: string) {
+  const version = await prisma.documentVersion.findFirstOrThrow({ where: { id: versionId, documentId } });
+  return version.content;
 }

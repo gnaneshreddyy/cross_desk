@@ -25,9 +25,11 @@ server.listen(env.PORT, () => {
 
 async function shutdown(signal: string) {
   console.log(`${signal} received, flushing live documents`);
+  // Stop taking edits first, so nothing arrives after the final save.
+  await io.close();
   await flushAllDocuments();
   await prisma.$disconnect();
-  server.close(() => process.exit(0));
+  process.exit(0);
 }
 
 process.on("SIGINT", () => void shutdown("SIGINT"));

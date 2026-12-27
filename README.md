@@ -28,6 +28,7 @@ The editor is [Monaco](https://microsoft.github.io/monaco-editor/), the editor i
 - [Realtime (Socket.IO) events](#realtime-socketio-events)
 - [Data model](#data-model)
 - [Roles and permissions](#roles-and-permissions)
+- [Running several servers](#running-several-servers)
 - [Saving, autosave and version history](#saving-autosave-and-version-history)
 - [Scripts](#scripts)
 - [Deployment](#deployment)
@@ -272,6 +273,7 @@ All settings are environment variables, read and checked in [`src/config/env.ts`
 | `REDIS_URL` | no | — | If set, Socket.IO uses Redis so several server instances can share messages. If Redis is unreachable, the server logs a warning and runs without it. |
 | `CORS_ORIGIN` | no | `*` | Comma-separated list of allowed browser origins |
 | `AUTOSAVE_DEBOUNCE_MS` | no | `1500` | How long after the last edit the server saves to Postgres |
+| `DOCUMENT_IDLE_MS` | no | `30000` | How long a file stays in memory after everyone closes it |
 | `SNAPSHOT_INTERVAL_MS` | no | `300000` | How often (5 min) the server takes an automatic version of files being edited |
 
 For the web app, `API_URL` changes where the Vite dev server forwards `/api` and `/socket.io`. The default is `http://localhost:4000`.
@@ -395,6 +397,19 @@ The schema is in [`prisma/schema.prisma`](prisma/schema.prisma).
 
 ---
 
+## Running several servers
+
+Several backend servers can serve the same file at once when they share `REDIS_URL`. Two layers keep them consistent:
+
+1. **Redis passes edits on immediately.** Each server sends every accepted edit to the others, and a server opening a file asks the others for edits they have not saved yet.
+2. **Saving merges instead of overwriting.** A save locks the document row, merges the server's Yjs state with the stored one, and writes the result. Yjs merges edits in any order, so two servers saving at once cannot erase each other's work. If Redis drops a message, the next save picks up the missing edit.
+
+If a server crashes before saving, any other server that has the file open saves its edits. Edits held only by the crashed server's memory are still lost, up to the autosave delay, unless a browser that has them reconnects and sends them again.
+
+The code is in [`collaboration.service.ts`](src/modules/collaboration/collaboration.service.ts), and [`collaboration.test.ts`](test/integration/collaboration.test.ts) tests it with real server processes, including a crash and servers that cannot reach each other.
+
+---
+
 ## Saving, autosave and version history
 
 | What | When | Where |
@@ -403,6 +418,7 @@ The schema is in [`prisma/schema.prisma`](prisma/schema.prisma).
 | **Autosave** | 1.5 s after the last edit | `documents` row (text + Yjs state) |
 | **Manual save** | Ctrl+S / **Save** button | Same |
 | **Auto snapshot** | Every 5 min, for files that were edited | A new `document_versions` row |
+| **On close** | 30 s after the last person closes the file | Saved, given a snapshot if it changed, then unloaded from memory |
 | **Manual snapshot** | **Snapshot** button | Same |
 | **On shutdown** | When the server receives SIGINT or SIGTERM | All open files are saved first |
 
@@ -418,7 +434,7 @@ Run these from the repo root:
 |---|---|
 | `npm run dev` | Start the API with auto-reload (`tsx watch`) |
 | `npm run build` / `npm start` | Compile to `dist/` and run the compiled server |
-| `npm test` | Unit tests (Vitest) |
+| `npm test` | Unit and integration tests (Vitest). Integration tests are skipped unless `TEST_DATABASE_URL` is set, see below |
 | `npm run smoke` | End-to-end check against a running API: registers a user, creates a room and file, connects two socket clients, sends an edit, takes a snapshot and checks the saved text |
 | `npm run lint` | ESLint (no `eslint.config.js` exists yet, so this fails until one is added) |
 | `npm run prisma:deploy` | Apply database migrations |
@@ -427,6 +443,16 @@ Run these from the repo root:
 | `npm run prisma:studio` | Browse the database in a GUI |
 | `npm --prefix web run dev` | Start the editor UI |
 | `npm --prefix web run build` | Build the editor UI into `web/dist` |
+
+### Integration tests
+
+These start real servers and need an empty Postgres database. Never point them at one with real data.
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/cross_desk_test npm test
+```
+
+On Windows PowerShell, run `$env:TEST_DATABASE_URL = "..."` first, then `npm test`. Set `TEST_REDIS_URL` to use a real Redis; otherwise the tests use a small built-in stand-in. GitHub Actions uses real Postgres and Redis.
 
 ---
 
@@ -453,8 +479,7 @@ Set `DATABASE_URL` (a hosted Postgres), `JWT_SECRET` and `CORS_ORIGIN` in the Ve
 
 ## Known limitations
 
-- **Running a single backend instance is safest.** Redis shares Socket.IO messages between instances, but each instance keeps its own in-memory copy of open files and its own presence list. Two instances serving the same file at once could each save different state.
-- **The REST restore endpoint** swaps the server's copy of the file wholesale. Browsers that have the file open can't merge that change, so the UI restores through Yjs instead. Prefer the UI's restore button.
+- **Permission changes can take up to 10 seconds on other servers** if Redis is down. Each connection remembers its access for that long. With Redis, or on a single server, changes apply at once.
 - **Presence lives in memory.** It resets when the server restarts. The file contents themselves are safe in Postgres.
 - **There is no offline editing.** If the connection drops, the status shows "offline" until it reconnects.
 - **Large bundle.** Monaco makes the web build fairly big (Vite warns about chunk size). This works, but loading parts of it on demand would speed up the first load.
