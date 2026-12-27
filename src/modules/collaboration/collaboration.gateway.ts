@@ -1,12 +1,26 @@
-import type { Server, Socket } from "socket.io";
+import type { DefaultEventsMap, Server, Socket } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
 import { Redis } from "ioredis";
+import type { z } from "zod";
 import { env } from "../../config/env.js";
 import { verifyToken, type AuthUser } from "../auth/auth.service.js";
-import { requireDocumentMember, requireDocumentWriteAccess } from "../../shared/permissions.js";
 import { HttpError } from "../../shared/http-error.js";
-import { applyDocumentUpdate, encodeDocumentState, roomChannel, saveDocumentState, toUint8Array } from "./collaboration.service.js";
-import { listPresence, patchPresence, removePresence, upsertPresence } from "../presence/presence.service.js";
+import { requireSocketAccess, userChannel, watchMemberships, type Access } from "./access.js";
+import { enableCluster } from "./cluster.js";
+import {
+  applyDocumentUpdate,
+  applyReplacementFromServer,
+  applyUpdateFromServer,
+  closeDocument,
+  encodeDocumentState,
+  encodeMissingFor,
+  onUpdateForLocalClients,
+  openDocument,
+  roomChannel,
+  saveDocumentState,
+  toUint8Array
+} from "./collaboration.service.js";
+import { listPresence, type PresenceState } from "../presence/presence.service.js";
 import { createVersion } from "../versions/versions.service.js";
 import {
   documentSavePayloadSchema,
@@ -17,15 +31,16 @@ import {
   versionCreatePayloadSchema
 } from "./collaboration.schemas.js";
 
-type AuthedSocket = Socket & {
-  user?: AuthUser;
+type SocketData = {
+  user: AuthUser;
+  access?: Access;
   activeRoom?: { roomId: string; documentId: string; channel: string };
+  presence?: PresenceState;
 };
 
-type JoinPayload = {
-  roomId: string;
-  documentId: string;
-};
+export type AuthedSocket = Socket<DefaultEventsMap, DefaultEventsMap, DefaultEventsMap, SocketData>;
+
+type Ack = (response: unknown) => void;
 
 export async function configureCollaboration(io: Server) {
   if (env.REDIS_URL) {
@@ -44,7 +59,8 @@ export async function configureCollaboration(io: Server) {
     try {
       await Promise.all([pubClient.connect(), subClient.connect()]);
       await pubClient.ping();
-      io.adapter(createAdapter(pubClient, subClient));
+      io.adapter(createAdapter(pubClient, subClient, { requestsTimeout: 2000 }));
+      enableCluster(io);
       console.log("Socket.IO Redis adapter enabled");
     } catch (error) {
       console.warn(
@@ -57,6 +73,19 @@ export async function configureCollaboration(io: Server) {
     }
   }
 
+  io.on("document:update", applyUpdateFromServer);
+  io.on("document:replaced", applyReplacementFromServer);
+  io.on("document:pull", (documentId: string, stateVector: string, reply: Ack) =>
+    reply(encodeMissingFor(documentId, stateVector))
+  );
+  onUpdateForLocalClients((documentId, update) => {
+    io.local.to(documentChannel(documentId)).emit("document:update", { documentId, update: [...update] });
+  });
+  watchMemberships(io, (socket) => {
+    emitSocketError(socket, new HttpError(403, "You no longer have access to this file"));
+    leaveActiveRoom(io, socket).catch(console.error);
+  });
+
   io.use(async (socket: AuthedSocket, next) => {
     try {
       const token =
@@ -68,7 +97,7 @@ export async function configureCollaboration(io: Server) {
         throw new HttpError(401, "Missing WebSocket token");
       }
 
-      socket.user = await verifyToken(token);
+      socket.data.user = await verifyToken(token);
       next();
     } catch (error) {
       next(error instanceof Error ? error : new Error("WebSocket authentication failed"));
@@ -76,163 +105,144 @@ export async function configureCollaboration(io: Server) {
   });
 
   io.on("connection", (socket: AuthedSocket) => {
-    socket.on("room:join", async (payload: JoinPayload, ack?: (response: unknown) => void) => {
-      try {
-        payload = parseSocketPayload(joinPayloadSchema, payload);
-        const user = requireSocketUser(socket);
-        const { document } = await requireDocumentMember(user.id, payload.documentId);
-        if (document.roomId !== payload.roomId) {
-          throw new HttpError(400, "Document does not belong to room");
+    void socket.join(userChannel(socket.data.user.id));
+
+    /** Validates the payload, runs the handler, and reports the result through the ack. */
+    function handle<T>(
+      event: string,
+      schema: z.ZodType<T>,
+      handler: (payload: T) => object | void | Promise<object | void>
+    ) {
+      socket.on(event, async (raw: unknown, ack?: Ack) => {
+        try {
+          const result = await handler(parseSocketPayload(schema, raw));
+          ack?.({ ok: true, ...result });
+        } catch (error) {
+          emitSocketError(socket, error, ack);
         }
+      });
+    }
 
-        const channel = roomChannel(payload.roomId, payload.documentId);
-        await socket.join(channel);
-        socket.activeRoom = { ...payload, channel };
+    // Joining and leaving have several async steps. Running them one at a time keeps a quick
+    // disconnect or a second join from leaving a file counted as open forever.
+    let roomQueue: Promise<unknown> = Promise.resolve();
+    function inOrder(work: () => Promise<void>) {
+      const result = roomQueue.then(work);
+      roomQueue = result.catch(() => undefined);
+      return result;
+    }
 
-        const presence = upsertPresence({
+    handle("room:join", joinPayloadSchema, (payload) =>
+      inOrder(async () => {
+        const { roomId, documentId } = payload;
+        await requireDocumentInRoom(socket, roomId, documentId, "read");
+        await leaveActiveRoom(io, socket);
+        await openDocument(documentId);
+
+        const { user } = socket.data;
+        const channel = roomChannel(roomId, documentId);
+        socket.data.activeRoom = { roomId, documentId, channel };
+        socket.data.presence = {
           socketId: socket.id,
           userId: user.id,
           name: user.name,
           email: user.email,
-          roomId: payload.roomId,
-          documentId: payload.documentId,
-          typing: false
-        });
+          roomId,
+          documentId,
+          typing: false,
+          updatedAt: new Date().toISOString()
+        };
+        // Join before reading the state, so no update falls between the two.
+        await socket.join([channel, documentChannel(documentId)]);
 
-        const state = await encodeDocumentState(payload.documentId);
-        socket.emit("document:sync", { documentId: payload.documentId, state: [...state] });
-        socket.to(channel).emit("room:user_joined", { user: presence });
-        io.to(channel).emit("presence:list", { users: listPresence(payload.roomId, payload.documentId) });
+        const state = await encodeDocumentState(documentId);
+        socket.emit("document:sync", { documentId, state: [...state] });
+        socket.to(channel).emit("room:user_joined", { user: socket.data.presence });
+        await emitPresenceList(io, channel);
+      })
+    );
+
+    socket.on("room:leave", async (_payload: unknown, ack?: Ack) => {
+      try {
+        await inOrder(() => leaveActiveRoom(io, socket));
         ack?.({ ok: true });
       } catch (error) {
         emitSocketError(socket, error, ack);
       }
     });
 
-    socket.on("room:leave", async (_payload: JoinPayload | undefined, ack?: (response: unknown) => void) => {
-      const active = socket.activeRoom;
-      if (active) {
-        await socket.leave(active.channel);
-        const presence = removePresence(socket.id);
-        socket.to(active.channel).emit("room:user_left", { user: presence });
-        io.to(active.channel).emit("presence:list", { users: listPresence(active.roomId, active.documentId) });
-        socket.activeRoom = undefined;
-      }
-      ack?.({ ok: true });
+    handle("document:update", documentUpdatePayloadSchema, async ({ roomId, documentId, update: raw }) => {
+      await requireDocumentInRoom(socket, roomId, documentId, "write");
+      const { user } = socket.data;
+      const update = toUint8Array(raw);
+      await applyDocumentUpdate(documentId, update, user.id);
+      socket
+        .to(roomChannel(roomId, documentId))
+        .emit("document:update", { documentId, update: [...update], userId: user.id });
     });
 
-    socket.on("document:update", async (payload: JoinPayload & { update: unknown }, ack?: (response: unknown) => void) => {
-      try {
-        payload = parseSocketPayload(documentUpdatePayloadSchema, payload);
-        const user = requireSocketUser(socket);
-        await requireDocumentWriteAccess(user.id, payload.documentId);
-        const update = toUint8Array(payload.update);
-        await applyDocumentUpdate(payload.documentId, update, user.id);
-
-        const channel = roomChannel(payload.roomId, payload.documentId);
-        socket.to(channel).emit("document:update", {
-          documentId: payload.documentId,
-          update: [...update],
-          userId: user.id
-        });
-        ack?.({ ok: true });
-      } catch (error) {
-        emitSocketError(socket, error, ack);
-      }
+    handle("document:save", documentSavePayloadSchema, async ({ documentId }) => {
+      await requireSocketAccess(socket, documentId, "write");
+      const { content } = await saveDocumentState(documentId);
+      socket.emit("document:saved", { documentId, content });
     });
 
-    socket.on("document:save", async (payload: { documentId: string }, ack?: (response: unknown) => void) => {
-      try {
-        payload = parseSocketPayload(documentSavePayloadSchema, payload);
-        const user = requireSocketUser(socket);
-        await requireDocumentWriteAccess(user.id, payload.documentId);
-        const saved = await saveDocumentState(payload.documentId);
-        socket.emit("document:saved", { documentId: payload.documentId, content: saved.content });
-        ack?.({ ok: true });
-      } catch (error) {
-        emitSocketError(socket, error, ack);
-      }
+    handle("version:create", versionCreatePayloadSchema, async ({ documentId }) => {
+      const { roomId } = await requireSocketAccess(socket, documentId, "write");
+      const version = await createVersion(documentId, socket.data.user.id, await encodeDocumentState(documentId));
+      io.to(roomChannel(roomId, documentId)).emit("version:created", { version });
+      return { version };
     });
 
-    socket.on("presence:update", (payload: Record<string, unknown>, ack?: (response: unknown) => void) => {
-      try {
-        const parsed = parseSocketPayload(presenceUpdatePayloadSchema, payload);
-        broadcastPresence(io, socket, parsed);
-        ack?.({ ok: true });
-      } catch (error) {
-        emitSocketError(socket, error, ack);
+    const updatePresence = (patch: z.infer<typeof presenceUpdatePayloadSchema>) => {
+      const { presence, activeRoom } = socket.data;
+      if (presence && activeRoom) {
+        socket.data.presence = { ...presence, ...patch, updatedAt: new Date().toISOString() };
+        io.to(activeRoom.channel).emit("presence:update", { user: socket.data.presence });
       }
-    });
-
-    socket.on("presence:cursor", (cursor: unknown, ack?: (response: unknown) => void) => {
-      try {
-        const parsed = parseSocketPayload(presenceUpdatePayloadSchema.pick({ cursor: true }).required(), { cursor });
-        broadcastPresence(io, socket, parsed);
-        ack?.({ ok: true });
-      } catch (error) {
-        emitSocketError(socket, error, ack);
-      }
-    });
-    socket.on("presence:selection", (selection: unknown, ack?: (response: unknown) => void) => {
-      try {
-        const parsed = parseSocketPayload(presenceUpdatePayloadSchema.pick({ selection: true }).required(), { selection });
-        broadcastPresence(io, socket, parsed);
-        ack?.({ ok: true });
-      } catch (error) {
-        emitSocketError(socket, error, ack);
-      }
-    });
-    socket.on("presence:typing", (typing: boolean, ack?: (response: unknown) => void) => {
-      try {
-        const parsed = parseSocketPayload(presenceUpdatePayloadSchema.pick({ typing: true }).required(), { typing });
-        broadcastPresence(io, socket, parsed);
-        ack?.({ ok: true });
-      } catch (error) {
-        emitSocketError(socket, error, ack);
-      }
-    });
-
-    socket.on("version:create", async (payload: { documentId: string }, ack?: (response: unknown) => void) => {
-      try {
-        payload = parseSocketPayload(versionCreatePayloadSchema, payload);
-        const user = requireSocketUser(socket);
-        await requireDocumentWriteAccess(user.id, payload.documentId);
-        const state = await encodeDocumentState(payload.documentId);
-        const version = await createVersion(payload.documentId, user.id, state);
-        io.to(socket.activeRoom?.channel ?? socket.id).emit("version:created", { version });
-        ack?.({ ok: true, version });
-      } catch (error) {
-        emitSocketError(socket, error, ack);
-      }
-    });
+    };
+    const { shape } = presenceUpdatePayloadSchema;
+    handle("presence:update", presenceUpdatePayloadSchema, updatePresence);
+    handle("presence:cursor", shape.cursor.unwrap(), (cursor) => updatePresence({ cursor }));
+    handle("presence:selection", shape.selection.unwrap(), (selection) => updatePresence({ selection }));
+    handle("presence:typing", shape.typing.unwrap(), (typing) => updatePresence({ typing }));
 
     socket.on("disconnect", () => {
-      const active = socket.activeRoom;
-      const presence = removePresence(socket.id);
-      if (active) {
-        socket.to(active.channel).emit("room:user_left", { user: presence });
-        io.to(active.channel).emit("presence:list", { users: listPresence(active.roomId, active.documentId) });
-      }
+      inOrder(() => leaveActiveRoom(io, socket)).catch(console.error);
     });
   });
 }
 
-function requireSocketUser(socket: AuthedSocket) {
-  if (!socket.user) {
-    throw new HttpError(401, "WebSocket authentication required");
+const documentChannel = (documentId: string) => `document:${documentId}`;
+
+async function requireDocumentInRoom(socket: AuthedSocket, roomId: string, documentId: string, need: "read" | "write") {
+  const access = await requireSocketAccess(socket, documentId, need);
+  if (access.roomId !== roomId) {
+    throw new HttpError(400, "Document does not belong to room");
   }
-  return socket.user;
 }
 
-function broadcastPresence(io: Server, socket: AuthedSocket, patch: Parameters<typeof patchPresence>[1]) {
-  const presence = patchPresence(socket.id, patch);
-  if (!presence || !socket.activeRoom) {
+async function leaveActiveRoom(io: Server, socket: AuthedSocket) {
+  const { activeRoom, presence } = socket.data;
+  if (!activeRoom) {
     return;
   }
-  io.to(socket.activeRoom.channel).emit("presence:update", { user: presence });
+  // Cleared before the first await, so a second call cannot close the document twice.
+  socket.data.activeRoom = undefined;
+  socket.data.presence = undefined;
+  closeDocument(activeRoom.documentId);
+
+  await socket.leave(activeRoom.channel);
+  await socket.leave(documentChannel(activeRoom.documentId));
+  io.to(activeRoom.channel).emit("room:user_left", { user: presence });
+  await emitPresenceList(io, activeRoom.channel);
 }
 
-function emitSocketError(socket: Socket, error: unknown, ack?: (response: unknown) => void) {
+async function emitPresenceList(io: Server, channel: string) {
+  io.to(channel).emit("presence:list", { users: await listPresence(io, channel) });
+}
+
+function emitSocketError(socket: AuthedSocket, error: unknown, ack?: Ack) {
   const message = error instanceof Error ? error.message : "Realtime operation failed";
   const payload = { ok: false, message };
   socket.emit("error", payload);

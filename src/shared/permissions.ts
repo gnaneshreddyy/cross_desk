@@ -4,6 +4,8 @@ import { HttpError } from "./http-error.js";
 
 const writeRoles: RoomRole[] = ["owner", "editor"];
 
+export const canWrite = (role: RoomRole) => writeRoles.includes(role);
+
 export async function requireRoomMember(userId: string, roomId: string) {
   const member = await prisma.roomMember.findUnique({
     where: { roomId_userId: { roomId, userId } }
@@ -18,7 +20,7 @@ export async function requireRoomMember(userId: string, roomId: string) {
 
 export async function requireRoomWriteAccess(userId: string, roomId: string) {
   const member = await requireRoomMember(userId, roomId);
-  if (!writeRoles.includes(member.role)) {
+  if (!canWrite(member.role)) {
     throw new HttpError(403, "Viewer role cannot modify this resource");
   }
   return member;
@@ -35,7 +37,7 @@ export async function requireDocumentMember(userId: string, documentId: string) 
 
 export async function requireDocumentWriteAccess(userId: string, documentId: string) {
   const { document, member } = await requireDocumentMember(userId, documentId);
-  if (!writeRoles.includes(member.role)) {
+  if (!canWrite(member.role)) {
     throw new HttpError(403, "Viewer role cannot modify this document");
   }
   return { document, member };

@@ -1,14 +1,21 @@
 import * as Y from "yjs";
 
-export function createYDocFromContent(content: string) {
+export function encodeStateFromContent(content: string, clientId?: number) {
   const ydoc = new Y.Doc();
+  if (clientId !== undefined) {
+    ydoc.clientID = clientId;
+  }
   ydoc.getText("code").insert(0, content);
-  return ydoc;
+  return Buffer.from(Y.encodeStateAsUpdate(ydoc));
 }
 
-export function encodeStateFromContent(content: string) {
-  const ydoc = createYDocFromContent(content);
-  return Buffer.from(Y.encodeStateAsUpdate(ydoc));
+/**
+ * The Yjs state of a stored document. Rows that only have text get a state built with a
+ * fixed client id, so every server derives the same one and merging them does not
+ * duplicate the text.
+ */
+export function loadStoredState(document: { yjsState: Uint8Array | null; content: string }) {
+  return new Uint8Array(document.yjsState ?? encodeStateFromContent(document.content, 1));
 }
 
 export function contentFromYjsState(state?: Uint8Array | Buffer | null) {

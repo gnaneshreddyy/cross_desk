@@ -5,9 +5,9 @@ import { asyncHandler } from "../../shared/async-handler.js";
 import { prisma } from "../../shared/prisma.js";
 import { validate } from "../../shared/validate.js";
 import { requireDocumentMember, requireDocumentWriteAccess } from "../../shared/permissions.js";
-import { createVersion, restoreVersion } from "./versions.service.js";
+import { createVersion, getVersionContent } from "./versions.service.js";
 import { routeParam } from "../../shared/request.js";
-import { replaceLiveDocumentState } from "../collaboration/collaboration.service.js";
+import { encodeDocumentState, replaceDocumentContent } from "../collaboration/collaboration.service.js";
 import { writeAuditLog } from "../../shared/audit.js";
 
 const router = Router();
@@ -39,7 +39,7 @@ router.post(
     const user = getCurrentUser(req);
     const documentId = routeParam(req, "documentId");
     await requireDocumentWriteAccess(user.id, documentId);
-    const version = await createVersion(documentId, user.id);
+    const version = await createVersion(documentId, user.id, await encodeDocumentState(documentId));
     res.status(201).json({ version });
   })
 );
@@ -52,10 +52,8 @@ router.post(
     const documentId = routeParam(req, "documentId");
     const versionId = routeParam(req, "versionId");
     await requireDocumentWriteAccess(user.id, documentId);
-    const document = await restoreVersion(documentId, versionId);
-    if (document.yjsState) {
-      await replaceLiveDocumentState(documentId, document.yjsState);
-    }
+    await replaceDocumentContent(documentId, await getVersionContent(documentId, versionId), user.id);
+    const document = await prisma.document.findUniqueOrThrow({ where: { id: documentId } });
     await writeAuditLog({ actorId: user.id, roomId: document.roomId, documentId, action: "version.restored", metadata: { versionId } });
     res.json({ document });
   })

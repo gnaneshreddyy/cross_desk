@@ -1,3 +1,5 @@
+import type { Server } from "socket.io";
+
 export type CursorPosition = {
   line: number;
   column: number;
@@ -21,36 +23,17 @@ export type PresenceState = {
   updatedAt: string;
 };
 
-const presenceBySocket = new Map<string, PresenceState>();
-
-function key(roomId: string, documentId: string) {
-  return `${roomId}:${documentId}`;
-}
-
-export function upsertPresence(state: Omit<PresenceState, "updatedAt"> & Partial<Pick<PresenceState, "updatedAt">>) {
-  const presence: PresenceState = {
-    ...state,
-    updatedAt: new Date().toISOString()
-  };
-  presenceBySocket.set(state.socketId, presence);
-  return presence;
-}
-
-export function patchPresence(socketId: string, patch: Partial<Pick<PresenceState, "cursor" | "selection" | "typing">>) {
-  const current = presenceBySocket.get(socketId);
-  if (!current) {
-    return undefined;
-  }
-  return upsertPresence({ ...current, ...patch });
-}
-
-export function removePresence(socketId: string) {
-  const current = presenceBySocket.get(socketId);
-  presenceBySocket.delete(socketId);
-  return current;
-}
-
-export function listPresence(roomId: string, documentId: string) {
-  const target = key(roomId, documentId);
-  return [...presenceBySocket.values()].filter((presence) => key(presence.roomId, presence.documentId) === target);
+/**
+ * Everyone in a channel, on every server. Presence is kept in socket.data, which
+ * fetchSockets() collects from the whole cluster.
+ */
+export async function listPresence(io: Server, channel: string): Promise<PresenceState[]> {
+  const sockets = await io
+    .in(channel)
+    .fetchSockets()
+    .catch((error: Error) => {
+      console.warn(`Listing only local participants: ${error.message}`);
+      return io.local.in(channel).fetchSockets();
+    });
+  return sockets.flatMap((socket) => socket.data.presence ?? []);
 }
